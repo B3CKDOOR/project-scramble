@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Secure message</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; padding: 2rem 1.5rem; max-width: 860px;
+  font-family: system-ui, sans-serif; background: #0b0b10; color: #e8e8f0;
+}
+h1 { font-weight: 600; margin-bottom: 0.25rem; }
+.sub { color: #8a8aa0; font-size: 0.9rem; margin-top: 0; }
+#keyinfo {
+  margin: 1rem 0 0.25rem; font-size: 0.8rem; color: #8a8aa0;
+  font-family: ui-monospace, monospace; word-break: break-all;
+}
+#keyinfo.ok { color: #7fd18c; }
+#keyinfo.err { color: #ff8080; }
+#disclaimer {
+  margin: 1rem 0; padding: 0.6rem 0.9rem; font-size: 0.85rem;
+  background: #2a1a1a; border: 1px solid #7a3030; border-radius: 8px;
+  color: #ffb0b0;
+}
+#editor {
+  position: relative; cursor: text; overflow: hidden;
+  background: #13131c; border: 1px solid #26263a; border-radius: 8px;
+  padding: 1rem; min-height: 10rem;
+  font-family: ui-monospace, "Cascadia Mono", monospace;
+  font-size: 0.9rem; line-height: 1.6;
+}
+#view { user-select: none; -webkit-user-select: none; }
+.line { min-height: 1.6em; white-space: pre-wrap; word-break: break-all; }
+.line.plain { color: #e8e8f0; }
+.line.enc { color: #9a7fff; }
+.caret { animation: blink 1s step-start infinite; color: #6d4aff; }
+@keyframes blink { 50% { opacity: 0; } }
+#ta {
+  position: absolute; left: 0; top: 0; width: 1px; height: 1px;
+  opacity: 0; border: 0; padding: 0; resize: none;
+}
+pre#armor {
+  margin: 0; display: none;
+  background: #13131c; border: 1px solid #26263a; border-radius: 8px;
+  padding: 1rem; white-space: pre-wrap; word-break: break-all;
+  font-family: ui-monospace, "Cascadia Mono", monospace;
+  font-size: 0.8rem; line-height: 1.5; color: #9a7fff;
+  user-select: text; -webkit-user-select: text;
+}
+.row { display: flex; gap: 0.5rem; margin: 0.75rem 0; flex-wrap: wrap; align-items: center; }
+button {
+  background: #1d1d2b; color: #e8e8f0; border: 1px solid #33334d;
+  border-radius: 8px; padding: 0.5rem 1.1rem; cursor: pointer; font: inherit;
+}
+button:hover:not(:disabled) { border-color: #6d4aff; }
+button:disabled { opacity: 0.4; cursor: wait; }
+label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; align-items: center; }
+#status { font-size: 0.85rem; color: #8a8aa0; }
+#status.err { color: #ff8080; }
+#status.ok { color: #7fd18c; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Secure message</h1>
+<p class="sub">Write a message only the recipient can read. Nothing is sent to any server.</p>
+
+<div id="keyinfo">Loading public key...</div>
+<div id="disclaimer">The scrambled text on screen is a visual effect only. ONLY use the Copy button - text selected on screen may not be really encrypted.</div>
+
+<div id="editor">
+  <div id="view"></div>
+  <textarea id="ta" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+</div>
+
+<div class="row">
+  <button id="copyBtn" disabled>Copy encrypted message</button>
+  <button id="mailBtn" hidden>Send email</button>
+  <button id="resetBtn" hidden>New message</button>
+  <button id="retryBtn" hidden>Retry key load</button>
+  <label class="chk"><input type="checkbox" id="liveLock" checked>Scramble lines as I write</label>
+  <span id="status"></span>
+</div>
+
+<pre id="armor"></pre>
+
+<script type="module">
+import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
+
+const KEY_URL = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
+const CONTACT_EMAIL = "b3ckdoor@protonmail.com";
+const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+
+const $ = (id) => document.getElementById(id);
+const ta = $("ta"), view = $("view"), editor = $("editor"), armor = $("armor");
+const copyBtn = $("copyBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), retryBtn = $("retryBtn");
+const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo");
+
+let publicKey = null;
+let armored = null;
+let cache = [];
+
+function setStatus(text, cls) { status.textContent = text; status.className = cls || ""; }
+function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
+function scrambleStr(s) { return Array.from(s, () => randChar()).join(""); }
+function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function render() {
+  const lines = ta.value.split("\n");
+  const lock = liveLock.checked;
+  view.innerHTML = "";
+  lines.forEach((line, i) => {
+    const isLast = i === lines.length - 1;
+    const div = document.createElement("div");
+    div.className = "line";
+    if (isLast || !lock) {
+      div.classList.add("plain");
+      div.textContent = line;
+      if (isLast) {
+        const caret = document.createElement("span");
+        caret.className = "caret";
+        caret.textContent = "▌";
+        div.appendChild(caret);
+      }
+      if (!isLast && !lock) div.innerHTML = esc(line);
+    } else {
+      if (!cache[i] || cache[i].src !== line) {
+        cache[i] = { src: line, scr: scrambleStr(line), settleAt: Date.now() + 500 };
+      }
+      div.classList.add("enc");
+      div.dataset.i = i;
+      div.textContent = cache[i].scr;
+    }
+    view.appendChild(div);
+  });
+  cache.length = lines.length;
+}
+
+setInterval(() => {
+  if (!liveLock.checked || armored) return;
+  const now = Date.now();
+  for (let i = 0; i < cache.length; i++) {
+    const c = cache[i];
+    if (!c || !c.scr) continue;
+    if (c.settleAt) {
+      if (now < c.settleAt) {
+        c.scr = scrambleStr(c.src);
+      } else {
+        delete c.settleAt;
+      }
+    } else {
+      const s = c.scr.split("");
+      const flips = Math.max(1, Math.round(s.length * 0.05));
+      for (let k = 0; k < flips; k++) s[(Math.random() * s.length) | 0] = randChar();
+      c.scr = s.join("");
+    }
+    const el = view.querySelector(`.line.enc[data-i="${i}"]`);
+    if (el) el.textContent = c.scr;
+  }
+}, 90);
+
+async function loadKey() {
+  keyinfo.className = "";
+  keyinfo.textContent = "Loading public key...";
+  copyBtn.disabled = true;
+  try {
+    const r = await fetch(KEY_URL, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const buf = new Uint8Array(await r.arrayBuffer());
+    const txt = new TextDecoder().decode(buf);
+    if (txt.includes("BEGIN PGP")) {
+      publicKey = await openpgp.readKey({ armoredKey: txt });
+    } else {
+      publicKey = await openpgp.readKey({ binaryKey: buf });
+    }
+    const fp = publicKey.getFingerprint().toUpperCase();
+    let uid = "";
+    try { uid = " (" + publicKey.users[0].userID.userID + ")"; } catch (e) {}
+    keyinfo.className = "ok";
+    keyinfo.textContent = "Encrypting to: " + uid + " " + fp;
+    setStatus("Ready");
+    retryBtn.hidden = true;
+    updateButtons();
+  } catch (e) {
+    publicKey = null;
+    keyinfo.className = "err";
+    keyinfo.textContent = "Could not load the public key. Encryption is disabled.";
+    setStatus("Key unavailable - try again later.", "err");
+    retryBtn.hidden = false;
+  }
+}
+
+function updateButtons() {
+  copyBtn.disabled = !(publicKey && ta.value.trim() && !armored);
+}
+
+async function encryptCurrent() {
+  const msg = ta.value.trim();
+  if (!msg || !publicKey) return null;
+  const message = await openpgp.createMessage({ text: msg });
+  return await openpgp.encrypt({ message, encryptionKeys: publicKey });
+}
+
+copyBtn.addEventListener("click", async () => {
+  if (!ta.value.trim()) return;
+  copyBtn.disabled = true;
+  setStatus("Encrypting...", "");
+  try {
+    armored = await encryptCurrent();
+    await navigator.clipboard.writeText(armored);
+    editor.style.display = "none";
+    $("disclaimer").hidden = true;
+    armor.textContent = armored;
+    armor.style.display = "block";
+    ta.disabled = true;
+    mailBtn.hidden = false;
+    resetBtn.hidden = false;
+    setStatus("Real PGP ciphertext copied to clipboard.", "ok");
+  } catch (e) {
+    setStatus("Encryption failed: " + e.message, "err");
+    copyBtn.disabled = false;
+  }
+});
+
+mailBtn.addEventListener("click", async () => {
+  if (!armored) return;
+  await navigator.clipboard.writeText(armored);
+  setStatus("Ciphertext copied again - paste it in your email.", "ok");
+  const url = "mailto:" + CONTACT_EMAIL +
+    "?subject=" + encodeURIComponent("Encrypted message") +
+    "&body=" + encodeURIComponent("Paste the copied ciphertext here, then send.");
+  window.location.href = url;
+});
+
+resetBtn.addEventListener("click", () => {
+  armored = null;
+  ta.disabled = false;
+  ta.value = "";
+  cache = [];
+  armor.style.display = "none";
+  armor.textContent = "";
+  editor.style.display = "block";
+  $("disclaimer").hidden = false;
+  mailBtn.hidden = true;
+  resetBtn.hidden = true;
+  render();
+  ta.focus();
+  setStatus(publicKey ? "Ready" : "Key unavailable - try again later.");
+  updateButtons();
+});
+
+retryBtn.addEventListener("click", loadKey);
+
+ta.addEventListener("input", () => { render(); updateButtons(); });
+liveLock.addEventListener("change", render);
+editor.addEventListener("click", () => { if (!ta.disabled) ta.focus(); });
+
+render();
+loadKey();
+</script>
+</body>
+</html>
