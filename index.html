@@ -17,11 +17,18 @@ h1 { font-weight: 600; margin-bottom: 0.25rem; }
   font-family: ui-monospace, monospace; word-break: break-all;
 }
 #keyinfo.ok { color: #7fd18c; }
+#keyinfo.warn { color: #ffb060; }
 #keyinfo.err { color: #ff8080; }
 #disclaimer {
   margin: 1rem 0; padding: 0.6rem 0.9rem; font-size: 0.85rem;
   background: #2a1a1a; border: 1px solid #7a3030; border-radius: 8px;
   color: #ffb0b0;
+}
+#disclaimer.revoked {
+  background: #3a1010; border-color: #ff3030; color: #ff9090; font-size: 1rem;
+}
+#disclaimer.obsolete {
+  background: #33230d; border-color: #b07020; color: #ffc080;
 }
 #editor {
   position: relative; cursor: text; overflow: hidden;
@@ -59,6 +66,7 @@ label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; alig
 #status { font-size: 0.85rem; color: #8a8aa0; }
 #status.err { color: #ff8080; }
 #status.ok { color: #7fd18c; }
+#status.warn { color: #ffb060; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -91,11 +99,12 @@ import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
 const KEY_URL = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
 const CONTACT_EMAIL = "b3ckdoor@protonmail.com";
 const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+const DISCLAIMER_TEXT = "The scrambled text on screen is a visual effect only. ONLY use the Copy button - text selected on screen may not be really encrypted.";
 
 const $ = (id) => document.getElementById(id);
 const ta = $("ta"), view = $("view"), editor = $("editor"), armor = $("armor");
 const copyBtn = $("copyBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), retryBtn = $("retryBtn");
-const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo");
+const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer");
 
 let publicKey = null;
 let armored = null;
@@ -105,6 +114,31 @@ function setStatus(text, cls) { status.textContent = text; status.className = cl
 function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
 function scrambleStr(s) { return Array.from(s, () => randChar()).join(""); }
 function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function die(message) {
+  publicKey = null;
+  keyinfo.className = "err";
+  keyinfo.textContent = message;
+  disclaimer.classList.add("revoked");
+  disclaimer.textContent = "THIS KEY IS REVOKED OR EXPIRED - DO NOT USE THIS PAGE TO SEND MESSAGES.";
+  setStatus("Key revoked.", "err");
+  retryBtn.hidden = false;
+  copyBtn.disabled = true;
+}
+
+function warnObsolete(reasonName) {
+  disclaimer.classList.add("obsolete");
+  disclaimer.textContent = "WARNING: this key was " + reasonName + ". The recipient may NOT be able to read your message. Continue at your own risk.";
+  keyinfo.className = "warn";
+  setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
+  retryBtn.hidden = false;
+}
+
+function resetNotices() {
+  disclaimer.classList.remove("revoked", "obsolete");
+  disclaimer.textContent = DISCLAIMER_TEXT;
+  disclaimer.hidden = false;
+}
 
 function render() {
   const lines = ta.value.split("\n");
@@ -164,6 +198,7 @@ async function loadKey() {
   keyinfo.className = "";
   keyinfo.textContent = "Loading public key...";
   copyBtn.disabled = true;
+  resetNotices();
   try {
     const r = await fetch(KEY_URL, { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
@@ -177,6 +212,33 @@ async function loadKey() {
     const fp = publicKey.getFingerprint().toUpperCase();
     let uid = "";
     try { uid = " (" + publicKey.users[0].userID.userID + ")"; } catch (e) {}
+
+    const revoked = await publicKey.isRevoked();
+    const exp = publicKey.getExpirationTime();
+    const expired = exp !== null && exp !== Infinity && exp < Date.now();
+
+    if (expired) {
+      die("Key is EXPIRED (fingerprint " + fp + "). Encryption is disabled.");
+      return;
+    }
+    if (revoked) {
+      const reasons = (publicKey.revocationSignatures || [])
+        .map((s) => s.reasonForRevocationFlag)
+        .filter((f) => f !== undefined && f !== null);
+      const soft = reasons.some((f) => f === 2 || f === 3);
+      const hard = reasons.some((f) => f === 0 || f === 1) || reasons.length === 0;
+      if (soft && !hard) {
+        const name = reasons.includes(2) ? "superseded by a newer key" : "retired";
+        warnObsolete(name);
+        keyinfo.textContent = "Key " + uid + " " + fp + " (REVOKED: " + name + ")";
+        setStatus("Key " + name + " - encryption allowed, delivery not guaranteed.", "warn");
+        updateButtons();
+        return;
+      }
+      die("Key is REVOKED (fingerprint " + fp + "). Encryption is disabled.");
+      return;
+    }
+
     keyinfo.className = "ok";
     keyinfo.textContent = "Encrypting to: " + uid + " " + fp;
     setStatus("Ready");
@@ -210,7 +272,7 @@ copyBtn.addEventListener("click", async () => {
     armored = await encryptCurrent();
     await navigator.clipboard.writeText(armored);
     editor.style.display = "none";
-    $("disclaimer").hidden = true;
+    disclaimer.hidden = true;
     armor.textContent = armored;
     armor.style.display = "block";
     ta.disabled = true;
@@ -241,7 +303,9 @@ resetBtn.addEventListener("click", () => {
   armor.style.display = "none";
   armor.textContent = "";
   editor.style.display = "block";
-  $("disclaimer").hidden = false;
+  disclaimer.hidden = false;
+  disclaimer.classList.remove("revoked", "obsolete");
+  disclaimer.textContent = DISCLAIMER_TEXT;
   mailBtn.hidden = true;
   resetBtn.hidden = true;
   render();
