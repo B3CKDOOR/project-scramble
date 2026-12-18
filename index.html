@@ -155,7 +155,7 @@ footer {
 <script type="module">
 import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
 
-const BUILD = "18/12/2026 04:26";
+const BUILD = "18/12/2026 05:40";
 const KEY_URL_PRIMARY = "key.gpg";
 const KEY_URL_FALLBACK = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
 const PIN_URL = "hash.txt";
@@ -188,34 +188,53 @@ function setStatus(text, cls) { status.textContent = text; status.className = cl
 function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
 function scrambleStr(s) { return Array.from(s, () => randChar()).join(""); }
 
-function classifyRevocation(reasons) {
-  const hard = reasons.some((f) => f === 0 || f === 2) || reasons.length === 0;
-  const soft = reasons.some((f) => f === 1 || f === 3);
+function revocationInfo(key) {
+  const sigs = key.revocationSignatures || [];
+  return sigs.map((s) => {
+    const flag = (s.reasonForRevocationFlag === undefined || s.reasonForRevocationFlag === null) ? 0 : s.reasonForRevocationFlag;
+    const text = (s.reasonForRevocationString || "").trim();
+    return { flag: flag, text: text };
+  });
+}
+
+function classifyRevocation(flags) {
+  const hard = flags.some((f) => f === 0 || f === 2) || flags.length === 0;
+  const soft = flags.some((f) => f === 1 || f === 3);
   return { hard: hard, soft: soft && !hard };
 }
 
-function softReasonName(reasons) {
-  if (reasons.includes(1)) return "superseded by a newer key";
-  if (reasons.includes(3)) return "no longer used";
+function softReasonName(flags) {
+  if (flags.includes(1)) return "superseded by a newer key";
+  if (flags.includes(3)) return "no longer used";
   return "retired";
 }
 
-function die(message) {
+function revComment(entries) {
+  const parts = [];
+  for (const e of entries) {
+    if (e.text && !parts.includes(e.text)) parts.push(e.text);
+  }
+  return parts.join(" / ");
+}
+
+function die(banner, detail) {
   publicKey = null;
   contactEmail = null;
   keyinfo.className = "err";
-  keyinfo.textContent = message;
+  keyinfo.textContent = detail;
   disclaimer.classList.add("revoked");
-  disclaimer.textContent = "THIS KEY IS REVOKED, EXPIRED OR DOES NOT MATCH THE PINNED FINGERPRINT IN HASH.TXT - DO NOT USE THIS PAGE TO SEND MESSAGES.";
-  setStatus("Key rejected.", "err");
+  disclaimer.textContent = banner;
+  setStatus("Sending disabled.", "err");
   retryBtn.hidden = false;
   copyBtn.disabled = true;
   addBtn.disabled = true;
 }
 
-function warnObsolete(reasonName) {
+function warnObsolete(reasonName, comment) {
   disclaimer.classList.add("obsolete");
-  disclaimer.textContent = "WARNING: this key was " + reasonName + ". The recipient may NOT be able to read your message. Continue at your own risk.";
+  disclaimer.textContent = "WARNING: this key was " + reasonName +
+    (comment ? " (" + comment + ")" : "") +
+    ". The recipient may NOT be able to read your message. Continue at your own risk.";
   keyinfo.className = "warn";
 }
 
@@ -298,12 +317,6 @@ function keyExpiryDate(key) {
   return new Date(Math.min(...finite));
 }
 
-function revocationReasons(key) {
-  return (key.revocationSignatures || [])
-    .map((s) => s.reasonForRevocationFlag)
-    .filter((f) => f !== undefined && f !== null);
-}
-
 function fmtDate(d) {
   const y = d.getFullYear();
   const mo = String(d.getMonth() + 1).padStart(2, "0");
@@ -352,7 +365,7 @@ async function checkKeyserver(fp) {
   return {
     state: "ok",
     revoked: revoked,
-    reasons: revocationReasons(key),
+    info: revocationInfo(key),
     exp: keyExpiryDate(key)
   };
 }
@@ -360,9 +373,12 @@ async function checkKeyserver(fp) {
 function ksLabel(ks) {
   if (ks.state === "ok") {
     if (ks.revoked) {
-      const cls = classifyRevocation(ks.reasons);
-      if (cls.soft) return { text: "reachable, REVOKED (soft: usable)", cls: "pinwarn" };
-      return { text: "reachable, REVOKED (hard deny)", cls: "pinerr" };
+      const flags = ks.info.map((e) => e.flag);
+      const cls = classifyRevocation(flags);
+      const comment = revComment(ks.info);
+      const suffix = comment ? " [" + comment + "]" : "";
+      if (cls.soft) return { text: "reachable, REVOKED (soft: usable)" + suffix, cls: "pinwarn" };
+      return { text: "reachable, REVOKED (hard deny)" + suffix, cls: "pinerr" };
     }
     if (ks.exp && ks.exp.getTime() < Date.now()) return { text: "reachable, EXPIRED", cls: "pinerr" };
     return { text: "reachable, no revocation", cls: "pinvalid" };
@@ -516,7 +532,8 @@ async function loadKey() {
       pinsList = [];
       loadedStatus = { text: "hash.txt FAILED: " + e.message, cls: "pinerr" };
       renderPins();
-      die("PIN FILE FAILED: " + e.message + " Do not use this page.");
+      die("Safety check unavailable: the pinned fingerprint file could not be loaded. Sending is disabled.",
+          "PIN FILE FAILED: " + e.message);
       return;
     }
     pinsList = pins;
@@ -546,7 +563,8 @@ async function loadKey() {
     if (!pins.some((p) => p.fp === fp)) {
       loadedStatus = { text: "FINGERPRINT MISMATCH (not pinned)", cls: "pinerr" };
       renderPins();
-      die("KEY FINGERPRINT MISMATCH (source: " + src + ") - this key is not pinned in hash.txt. Do not use this page.");
+      die("Safety check failed: this key does not match the fingerprint pinned by this page. Sending is disabled.",
+          "KEY FINGERPRINT MISMATCH (source: " + src + ") - not pinned in hash.txt.");
       return;
     }
 
@@ -562,7 +580,7 @@ async function loadKey() {
     contactEmail = email;
 
     const baseRevoked = await publicKey.isRevoked();
-    const baseReasons = revocationReasons(publicKey);
+    const baseInfo = revocationInfo(publicKey);
     const baseExp = keyExpiryDate(publicKey);
 
     let ks = { state: "error", detail: "not checked" };
@@ -574,11 +592,11 @@ async function loadKey() {
     ksStatus = ksLabel(ks);
 
     let ksRevoked = false;
-    let ksReasons = [];
+    let ksInfo = [];
     let ksExp = null;
     if (ks.state === "ok") {
       ksRevoked = ks.revoked;
-      ksReasons = ks.reasons;
+      ksInfo = ks.info;
       ksExp = ks.exp;
     }
 
@@ -587,32 +605,38 @@ async function loadKey() {
     const expired = expDate !== null && expDate.getTime() < Date.now();
 
     const allRevoked = baseRevoked || ksRevoked;
-    const allReasons = baseReasons.concat(ksReasons);
+    const allInfo = baseInfo.concat(ksInfo);
+    const allFlags = allInfo.map((e) => e.flag);
+    const comment = revComment(allInfo);
+    const commentSuffix = comment ? " [" + comment + "]" : "";
     const lbl = expiryLabel();
+    const cls = allRevoked ? classifyRevocation(allFlags) : { hard: false, soft: false };
 
-    if (expired) {
-      loadedStatus = { text: "EXPIRED (was valid until " + fmtDate(expDate) + ")", cls: "pinerr" };
+    if (allRevoked && cls.hard) {
+      const why = allFlags.includes(2) ? "revoked as compromised" : "revoked without a reason";
+      loadedStatus = { text: "REVOKED (hard deny)" + commentSuffix, cls: "pinerr" };
       renderPins();
-      die("Key is EXPIRED (was valid until " + fmtDate(expDate) + ", source: " + src + "). Encryption is disabled.");
+      die("The key in use is deemed insecure (" + why + "). Safety systems prevent sending with it.",
+          "Key REVOKED (fingerprint " + fp + ", source: " + src + ")" + commentSuffix + ".");
       return;
     }
-    if (allRevoked) {
-      const cls = classifyRevocation(allReasons);
-      if (cls.soft) {
-        const reasonName = softReasonName(allReasons);
-        loadedStatus = { text: "REVOKED (" + reasonName + ", usable)", cls: "pinwarn" };
-        renderPins();
-        warnObsolete(reasonName);
-        keyinfo.textContent = "Encrypting with key: " + name + (lbl ? " (valid until " + lbl + ")" : "") + " (REVOKED: " + reasonName + ")";
-        source.textContent = src;
-        setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
-        addBtn.disabled = !unstableChk.checked;
-        updateButtons();
-        return;
-      }
-      loadedStatus = { text: "REVOKED (hard deny)", cls: "pinerr" };
+    if (expired) {
+      loadedStatus = { text: "EXPIRED (was valid until " + fmtDate(expDate) + ")" + commentSuffix, cls: "pinerr" };
       renderPins();
-      die("Key is REVOKED (fingerprint " + fp + ", source: " + src + "). Encryption is disabled.");
+      die("This key has expired. Sending is disabled.",
+          "Key EXPIRED (was valid until " + fmtDate(expDate) + ", source: " + src + ").");
+      return;
+    }
+    if (allRevoked && cls.soft) {
+      const reasonName = softReasonName(allFlags);
+      loadedStatus = { text: "REVOKED (" + reasonName + ", usable)" + commentSuffix, cls: "pinwarn" };
+      renderPins();
+      warnObsolete(reasonName, comment);
+      keyinfo.textContent = "Encrypting with key: " + name + (lbl ? " (valid until " + lbl + ")" : "") + " (REVOKED: " + reasonName + commentSuffix + ")";
+      source.textContent = src;
+      setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
+      addBtn.disabled = !unstableChk.checked;
+      updateButtons();
       return;
     }
 
@@ -626,13 +650,9 @@ async function loadKey() {
     addBtn.disabled = !unstableChk.checked;
     updateButtons();
   } catch (e) {
-    publicKey = null;
-    contactEmail = null;
-    keyinfo.className = "err";
-    keyinfo.textContent = "Could not load the public key. Encryption is disabled.";
-    setStatus("Key unavailable (" + e.message + ").", "err");
-    retryBtn.hidden = false;
     renderPins();
+    die("The public key could not be loaded. Sending is disabled.",
+        "Key unavailable (" + e.message + ").");
   }
 }
 
