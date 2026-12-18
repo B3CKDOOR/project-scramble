@@ -69,6 +69,17 @@ button {
 button:hover:not(:disabled) { border-color: #6d4aff; }
 button:disabled { opacity: 0.4; cursor: wait; }
 label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; align-items: center; }
+#pinsbox {
+  display: none; margin: 2rem 0 0; padding: 0.75rem 1rem;
+  background: #101018; border: 1px solid #1e1e2c; border-radius: 8px;
+  font-family: ui-monospace, monospace; font-size: 0.72rem; line-height: 1.7;
+  color: #8a8aa0; word-break: break-all; user-select: text; -webkit-user-select: text;
+}
+#pinsbox .pintitle { color: #55556a; margin-bottom: 0.3rem; font-size: 0.72rem; }
+#pinsbox .pinvalid { color: #7fd18c; }
+#pinsbox .pinwarn { color: #ffb060; }
+#pinsbox .pinerr { color: #ff8080; }
+#pinsbox .pinneutral { color: #55556a; }
 footer {
   position: fixed; left: 0; right: 0; bottom: 0;
   display: flex; justify-content: space-between; align-items: flex-end;
@@ -77,6 +88,11 @@ footer {
 }
 #footleft { display: flex; flex-direction: column; gap: 0.2rem; }
 #unstable { pointer-events: auto; }
+#srcrow { pointer-events: auto; display: none; font-size: 0.72rem; color: #55556a; align-items: center; gap: 0.3rem; }
+#srcsel {
+  font: inherit; color: #8a8aa0; background: #13131c; border: 1px solid #26263a;
+  border-radius: 4px; padding: 0.1rem 0.3rem; font-size: 0.72rem;
+}
 #source { color: #3a3a4a; user-select: text; -webkit-user-select: text; }
 #status { color: #7fd18c; text-align: right; }
 #status.warn { color: #ffb060; }
@@ -110,9 +126,22 @@ footer {
 
 <input type="file" id="fileIn" multiple hidden>
 
+<div id="pinsbox">
+  <div class="pintitle">pinned fingerprints (hash.txt)</div>
+  <div id="pinrows"></div>
+</div>
+
 <footer>
   <div id="footleft">
     <label class="chk" id="unstable"><input type="checkbox" id="unstableChk">Unstable features</label>
+    <div id="srcrow">
+      key source:
+      <select id="srcsel">
+        <option value="auto">auto (repo, then profile)</option>
+        <option value="local">repo only (key.gpg)</option>
+        <option value="remote">profile repo only</option>
+      </select>
+    </div>
     <span id="source"></span>
   </div>
   <span id="status"></span>
@@ -132,7 +161,8 @@ const $ = (id) => document.getElementById(id);
 const ta = $("ta"), view = $("view"), editor = $("editor"), armor = $("armor"), downloads = $("downloads");
 const copyBtn = $("copyBtn"), addBtn = $("addBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), retryBtn = $("retryBtn");
 const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer"), source = $("source");
-const fileIn = $("fileIn"), unstableChk = $("unstableChk");
+const fileIn = $("fileIn"), unstableChk = $("unstableChk"), srcsel = $("srcsel"), srcrow = $("srcrow");
+const pinsbox = $("pinsbox"), pinrows = $("pinrows");
 
 let publicKey = null;
 let contactEmail = null;
@@ -140,6 +170,10 @@ let armored = null;
 let cache = [];
 let files = [];
 let fileCache = {};
+let pinsList = [];
+let loadedFp = null;
+let loadedStatus = null;
+let loadSrc = "auto";
 
 function setStatus(text, cls) { status.textContent = text; status.className = cls || ""; }
 function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
@@ -333,36 +367,73 @@ setInterval(() => {
   });
 }, 90);
 
+function renderPins() {
+  pinrows.innerHTML = "";
+  pinsList.forEach((p) => {
+    const div = document.createElement("div");
+    let txt = p + "  ";
+    if (loadedFp === p && loadedStatus) {
+      txt += loadedStatus.text;
+      div.className = loadedStatus.cls;
+    } else if (loadedFp && loadedFp !== p) {
+      txt += "not the loaded key";
+      div.className = "pinneutral";
+    } else {
+      txt += "not evaluated";
+      div.className = "pinneutral";
+    }
+    div.textContent = txt;
+    pinrows.appendChild(div);
+  });
+}
+
 async function loadKey() {
   keyinfo.className = "";
   keyinfo.textContent = "Loading public key...";
   copyBtn.disabled = true;
   source.textContent = "";
+  loadedFp = null;
+  loadedStatus = null;
   resetNotices();
   try {
     let pins;
     try {
       pins = await loadPin();
     } catch (e) {
+      pinsList = [];
+      loadedStatus = { text: "hash.txt FAILED: " + e.message, cls: "pinerr" };
+      renderPins();
       die("PIN FILE FAILED: " + e.message + " Do not use this page.");
       return;
     }
+    pinsList = pins;
 
     let buf = null;
     let src = "";
-    try {
+    if (loadSrc === "local") {
       buf = await fetchKeyBytes(KEY_URL_PRIMARY);
       src = "key.gpg";
-    } catch (e) {
+    } else if (loadSrc === "remote") {
       buf = await fetchKeyBytes(KEY_URL_FALLBACK);
       src = "profile repo";
+    } else {
+      try {
+        buf = await fetchKeyBytes(KEY_URL_PRIMARY);
+        src = "key.gpg";
+      } catch (e) {
+        buf = await fetchKeyBytes(KEY_URL_FALLBACK);
+        src = "profile repo";
+      }
     }
 
     publicKey = await parseKey(buf);
 
     const fp = publicKey.getFingerprint().toUpperCase();
+    loadedFp = fp;
     if (!pins.includes(fp)) {
-      die("KEY FINGERPRINT MISMATCH - this key is not pinned in hash.txt. Do not use this page.");
+      loadedStatus = { text: "FINGERPRINT MISMATCH (not pinned)", cls: "pinerr" };
+      renderPins();
+      die("KEY FINGERPRINT MISMATCH (source: " + src + ") - this key is not pinned in hash.txt. Do not use this page.");
       return;
     }
 
@@ -380,9 +451,12 @@ async function loadKey() {
     const revoked = await publicKey.isRevoked();
     const expDate = keyExpiryDate();
     const expired = expDate !== null && expDate.getTime() < Date.now();
+    const lbl = expiryLabel();
 
     if (expired) {
-      die("Key is EXPIRED (was valid until " + fmtDate(expDate) + ", fingerprint " + fp + "). Encryption is disabled.");
+      loadedStatus = { text: "EXPIRED (was valid until " + fmtDate(expDate) + ")", cls: "pinerr" };
+      renderPins();
+      die("Key is EXPIRED (was valid until " + fmtDate(expDate) + ", source: " + src + "). Encryption is disabled.");
       return;
     }
     if (revoked) {
@@ -393,8 +467,9 @@ async function loadKey() {
       const hard = reasons.some((f) => f === 0 || f === 1) || reasons.length === 0;
       if (soft && !hard) {
         const reasonName = reasons.includes(2) ? "superseded by a newer key" : "retired";
+        loadedStatus = { text: "REVOKED (" + reasonName + ", usable)", cls: "pinwarn" };
+        renderPins();
         warnObsolete(reasonName);
-        const lbl = expiryLabel();
         keyinfo.textContent = "Encrypting with key: " + name + (lbl ? " (valid until " + lbl + ")" : "") + " (REVOKED: " + reasonName + ")";
         source.textContent = src;
         setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
@@ -402,11 +477,14 @@ async function loadKey() {
         updateButtons();
         return;
       }
-      die("Key is REVOKED (fingerprint " + fp + "). Encryption is disabled.");
+      loadedStatus = { text: "REVOKED (hard deny)", cls: "pinerr" };
+      renderPins();
+      die("Key is REVOKED (fingerprint " + fp + ", source: " + src + "). Encryption is disabled.");
       return;
     }
 
-    const lbl = expiryLabel();
+    loadedStatus = { text: "VALID" + (lbl ? " (until " + lbl + ")" : ""), cls: "pinvalid" };
+    renderPins();
     keyinfo.className = "";
     keyinfo.textContent = "Encrypting with key: " + name + (lbl ? " (valid until " + lbl + ")" : "");
     source.textContent = src;
@@ -421,6 +499,7 @@ async function loadKey() {
     keyinfo.textContent = "Could not load the public key. Encryption is disabled.";
     setStatus("Key unavailable - try again later.", "err");
     retryBtn.hidden = false;
+    renderPins();
   }
 }
 
@@ -546,8 +625,18 @@ unstableChk.addEventListener("change", () => {
     }
     addBtn.hidden = false;
     addBtn.disabled = !publicKey;
+    srcrow.style.display = "flex";
+    pinsbox.style.display = "block";
+    renderPins();
   } else {
     addBtn.hidden = true;
+    srcrow.style.display = "none";
+    pinsbox.style.display = "none";
+    if (loadSrc !== "auto") {
+      srcsel.value = "auto";
+      loadSrc = "auto";
+      loadKey();
+    }
     if (files.length > 0) {
       files = [];
       fileCache = {};
@@ -556,6 +645,11 @@ unstableChk.addEventListener("change", () => {
       setStatus("Files discarded - unstable features disabled.", "warn");
     }
   }
+});
+
+srcsel.addEventListener("change", () => {
+  loadSrc = srcsel.value;
+  loadKey();
 });
 
 addBtn.addEventListener("click", () => fileIn.click());
