@@ -7,16 +7,15 @@
 <style>
 * { box-sizing: border-box; }
 body {
-  margin: 0 auto; padding: 2rem 1.5rem; max-width: 860px;
+  margin: 0 auto; padding: 2rem 1.5rem 4rem; max-width: 860px;
   font-family: system-ui, sans-serif; background: #0b0b10; color: #e8e8f0;
 }
 h1 { font-weight: 600; margin-bottom: 0.25rem; }
 .sub { color: #8a8aa0; font-size: 0.9rem; margin-top: 0; }
 #keyinfo {
-  margin: 1rem 0 0.25rem; font-size: 0.8rem; color: #8a8aa0;
+  margin: 1rem 0 0.25rem; font-size: 0.8rem; color: #7fd18c;
   font-family: ui-monospace, monospace; word-break: break-all;
 }
-#keyinfo.ok { color: #7fd18c; }
 #keyinfo.warn { color: #ffb060; }
 #keyinfo.err { color: #ff8080; }
 #disclaimer {
@@ -63,10 +62,16 @@ button {
 button:hover:not(:disabled) { border-color: #6d4aff; }
 button:disabled { opacity: 0.4; cursor: wait; }
 label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; align-items: center; }
-#status { font-size: 0.85rem; color: #8a8aa0; }
-#status.err { color: #ff8080; }
-#status.ok { color: #7fd18c; }
+footer {
+  position: fixed; left: 0; right: 0; bottom: 0;
+  display: flex; justify-content: space-between;
+  padding: 0.4rem 1.2rem; pointer-events: none;
+  font-size: 0.75rem;
+}
+#source { color: #3a3a4a; user-select: text; -webkit-user-select: text; }
+#status { color: #7fd18c; text-align: right; }
 #status.warn { color: #ffb060; }
+#status.err { color: #ff8080; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -75,7 +80,7 @@ label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; alig
 <p class="sub">Write a message only the recipient can read. Nothing is sent to any server.</p>
 
 <div id="keyinfo">Loading public key...</div>
-<div id="disclaimer">The scrambled text on screen is a visual effect only. ONLY use the Copy button - text selected on screen may not be really encrypted.</div>
+<div id="disclaimer">The scrambled text is just an animation, not actual encryption. ONLY use the Copy button to get the real encrypted message.</div>
 
 <div id="editor">
   <div id="view"></div>
@@ -88,10 +93,14 @@ label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; alig
   <button id="resetBtn" hidden>New message</button>
   <button id="retryBtn" hidden>Retry key load</button>
   <label class="chk"><input type="checkbox" id="liveLock" checked>Scramble lines as I write</label>
-  <span id="status"></span>
 </div>
 
 <pre id="armor"></pre>
+
+<footer>
+  <span id="source"></span>
+  <span id="status"></span>
+</footer>
 
 <script type="module">
 import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
@@ -100,12 +109,12 @@ const KEY_URL_PRIMARY = "key.gpg";
 const KEY_URL_FALLBACK = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
 const PIN_URL = "hash.txt";
 const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
-const DISCLAIMER_TEXT = "The scrambled text on screen is a visual effect only. ONLY use the Copy button - text selected on screen may not be really encrypted.";
+const DISCLAIMER_TEXT = "The scrambled text is just an animation, not actual encryption. ONLY use the Copy button to get the real encrypted message.";
 
 const $ = (id) => document.getElementById(id);
 const ta = $("ta"), view = $("view"), editor = $("editor"), armor = $("armor");
 const copyBtn = $("copyBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), retryBtn = $("retryBtn");
-const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer");
+const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer"), source = $("source");
 
 let publicKey = null;
 let contactEmail = null;
@@ -225,6 +234,7 @@ async function loadKey() {
   keyinfo.className = "";
   keyinfo.textContent = "Loading public key...";
   copyBtn.disabled = true;
+  source.textContent = "";
   resetNotices();
   try {
     let pins;
@@ -236,20 +246,20 @@ async function loadKey() {
     }
 
     let buf = null;
-    let source = "";
+    let src = "";
     try {
       buf = await fetchKeyBytes(KEY_URL_PRIMARY);
-      source = "key.gpg";
+      src = "key.gpg";
     } catch (e) {
       buf = await fetchKeyBytes(KEY_URL_FALLBACK);
-      source = "profile repo";
+      src = "profile repo";
     }
 
     publicKey = await parseKey(buf);
 
     const fp = publicKey.getFingerprint().toUpperCase();
     if (!pins.includes(fp)) {
-      die("KEY FINGERPRINT MISMATCH (source: " + source + ") - this key is not pinned in hash.txt. Do not use this page.");
+      die("KEY FINGERPRINT MISMATCH - this key is not pinned in hash.txt. Do not use this page.");
       return;
     }
 
@@ -269,7 +279,7 @@ async function loadKey() {
     const expired = exp !== null && exp !== Infinity && exp < Date.now();
 
     if (expired) {
-      die("Key is EXPIRED (fingerprint " + fp + ", source: " + source + "). Encryption is disabled.");
+      die("Key is EXPIRED (fingerprint " + fp + "). Encryption is disabled.");
       return;
     }
     if (revoked) {
@@ -281,17 +291,19 @@ async function loadKey() {
       if (soft && !hard) {
         const reasonName = reasons.includes(2) ? "superseded by a newer key" : "retired";
         warnObsolete(reasonName);
-        keyinfo.textContent = "Encrypting to: " + name + " " + fp + " (REVOKED: " + reasonName + ", source: " + source + ")";
+        keyinfo.textContent = "Encrypting with key: " + name + " (REVOKED: " + reasonName + ")";
+        source.textContent = src;
         setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
         updateButtons();
         return;
       }
-      die("Key is REVOKED (fingerprint " + fp + ", source: " + source + "). Encryption is disabled.");
+      die("Key is REVOKED (fingerprint " + fp + "). Encryption is disabled.");
       return;
     }
 
-    keyinfo.className = "ok";
-    keyinfo.textContent = "Encrypting to: " + name + " " + fp + " (source: " + source + ")";
+    keyinfo.className = "";
+    keyinfo.textContent = "Encrypting with key: " + name;
+    source.textContent = src;
     setStatus("Ready");
     retryBtn.hidden = true;
     updateButtons();
@@ -330,7 +342,7 @@ copyBtn.addEventListener("click", async () => {
     ta.disabled = true;
     mailBtn.hidden = !contactEmail;
     resetBtn.hidden = false;
-    setStatus("Real PGP ciphertext copied to clipboard.", "ok");
+    setStatus("Ciphertext copied to clipboard.", "ok");
   } catch (e) {
     setStatus("Encryption failed: " + e.message, "err");
     copyBtn.disabled = false;
@@ -340,7 +352,7 @@ copyBtn.addEventListener("click", async () => {
 mailBtn.addEventListener("click", async () => {
   if (!armored || !contactEmail) return;
   await navigator.clipboard.writeText(armored);
-  setStatus("Ciphertext copied again - paste it in your email.", "ok");
+  setStatus("Ciphertext copied - paste it in your email.", "ok");
   const url = "mailto:" + contactEmail +
     "?subject=" + encodeURIComponent("Encrypted message") +
     "&body=" + encodeURIComponent("Paste the copied ciphertext here, then send.");
@@ -362,7 +374,7 @@ resetBtn.addEventListener("click", () => {
   resetBtn.hidden = true;
   render();
   ta.focus();
-  setStatus(publicKey ? "Ready" : "Key unavailable - try again later.");
+  setStatus(publicKey ? "Ready" : "Key unavailable - try again later.", publicKey ? "" : "err");
   updateButtons();
 });
 
