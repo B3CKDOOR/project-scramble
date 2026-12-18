@@ -209,10 +209,19 @@ async function loadPin() {
   const r = await fetch(PIN_URL, { cache: "no-store" });
   if (!r.ok) throw new Error("hash.txt unavailable (HTTP " + r.status + ")");
   const text = await r.text();
-  const pins = text
-    .split("\n")
-    .map((l) => l.replace(/\s+/g, "").toUpperCase())
-    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  const pins = [];
+  for (let raw of text.split("\n")) {
+    let comment = "";
+    let line = raw;
+    const hashIdx = raw.indexOf("#");
+    if (hashIdx !== -1) {
+      line = raw.slice(0, hashIdx);
+      comment = raw.slice(hashIdx + 1).trim();
+    }
+    const fp = line.replace(/\s+/g, "").toUpperCase();
+    if (fp.length === 0) continue;
+    pins.push({ fp: fp, comment: comment });
+  }
   if (pins.length === 0) throw new Error("hash.txt contains no fingerprints");
   return pins;
 }
@@ -350,7 +359,7 @@ setInterval(() => {
   }
   Object.keys(fileCache).forEach((idx) => {
     const c = fileCache[idx];
-    if (!c || !c.scr) return;
+    if (!c || !c.scr) continue;
     if (c.settleAt) {
       if (now < c.settleAt) c.scr = scrambleStr(c.src);
       else delete c.settleAt;
@@ -371,15 +380,16 @@ function renderPins() {
   pinrows.innerHTML = "";
   pinsList.forEach((p) => {
     const div = document.createElement("div");
-    let txt = p + "  ";
-    if (loadedFp === p && loadedStatus) {
+    let txt = p.fp + "  ";
+    if (p.comment) txt += "[" + p.comment + "] ";
+    if (loadedFp === p.fp && loadedStatus) {
       txt += loadedStatus.text;
       div.className = loadedStatus.cls;
-    } else if (loadedFp && loadedFp !== p) {
-      txt += "not the loaded key";
+    } else if (loadedFp && loadedFp !== p.fp) {
+      txt += "- not the loaded key";
       div.className = "pinneutral";
     } else {
-      txt += "not evaluated";
+      txt += "- not evaluated";
       div.className = "pinneutral";
     }
     div.textContent = txt;
@@ -430,7 +440,7 @@ async function loadKey() {
 
     const fp = publicKey.getFingerprint().toUpperCase();
     loadedFp = fp;
-    if (!pins.includes(fp)) {
+    if (!pins.some((p) => p.fp === fp)) {
       loadedStatus = { text: "FINGERPRINT MISMATCH (not pinned)", cls: "pinerr" };
       renderPins();
       die("KEY FINGERPRINT MISMATCH (source: " + src + ") - this key is not pinned in hash.txt. Do not use this page.");
