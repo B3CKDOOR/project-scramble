@@ -359,7 +359,7 @@ setInterval(() => {
   }
   Object.keys(fileCache).forEach((idx) => {
     const c = fileCache[idx];
-    if (!c || !c.scr) continue;
+    if (!c || !c.scr) return;
     if (c.settleAt) {
       if (now < c.settleAt) c.scr = scrambleStr(c.src);
       else delete c.settleAt;
