@@ -153,6 +153,8 @@ import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
 const KEY_URL_PRIMARY = "key.gpg";
 const KEY_URL_FALLBACK = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
 const PIN_URL = "hash.txt";
+const KS_URL = "https://keys.openpgp.org/vks/v1/by-fingerprint/";
+const FETCH_TIMEOUT_MS = 15000;
 const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const DISCLAIMER_TEXT = "The scrambled text is just an animation, not actual encryption. ONLY use the Copy button to get the real encrypted message.";
 const MAX_FILE_MB = 10;
@@ -173,12 +175,12 @@ let fileCache = {};
 let pinsList = [];
 let loadedFp = null;
 let loadedStatus = null;
+let ksStatus = null;
 let loadSrc = "auto";
 
 function setStatus(text, cls) { status.textContent = text; status.className = cls || ""; }
 function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
 function scrambleStr(s) { return Array.from(s, () => randChar()).join(""); }
-function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 
 function die(message) {
   publicKey = null;
@@ -205,20 +207,23 @@ function resetNotices() {
   disclaimer.hidden = false;
 }
 
-async function fetchWithTimeout(url) {
+async function fetchWithTimeout(url, ms) {
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 15000);
+  const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    const r = await fetch(url, { cache: "no-store", signal: ctrl.signal });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return new Uint8Array(await r.arrayBuffer());
+    return await fetch(url, { cache: "no-store", signal: ctrl.signal });
   } finally {
-    clearTimeout(t);
+    clearTimeout(timer);
   }
 }
 
 async function loadPin() {
-  const r = await fetch(PIN_URL, { cache: "no-store" });
+  let r;
+  try {
+    r = await fetchWithTimeout(PIN_URL, FETCH_TIMEOUT_MS);
+  } catch (e) {
+    throw new Error(e.name === "AbortError" ? "hash.txt timed out" : "hash.txt unreachable");
+  }
   if (!r.ok) throw new Error("hash.txt unavailable (HTTP " + r.status + ")");
   const text = await r.text();
   const pins = [];
@@ -239,7 +244,14 @@ async function loadPin() {
 }
 
 async function fetchKeyBytes(url) {
-  return await fetchWithTimeout(url);
+  let r;
+  try {
+    r = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
+  } catch (e) {
+    throw new Error(e.name === "AbortError" ? "timed out" : "network error");
+  }
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return new Uint8Array(await r.arrayBuffer());
 }
 
 async function parseKey(buf) {
@@ -250,14 +262,15 @@ async function parseKey(buf) {
   return await openpgp.readKey({ binaryKey: buf });
 }
 
-function keyExpiryDate() {
+function keyExpiryDate(key) {
+  const k = key || publicKey;
   const times = [];
   try {
-    const pe = publicKey.getExpirationTime();
+    const pe = k.getExpirationTime();
     if (pe instanceof Date) times.push(pe.getTime());
   } catch (e) {}
   try {
-    for (const sk of publicKey.subkeys) {
+    for (const sk of k.subkeys) {
       const se = sk.getExpirationTime();
       if (se instanceof Date) times.push(se.getTime());
     }
@@ -267,32 +280,10 @@ function keyExpiryDate() {
   return new Date(Math.min(...finite));
 }
 
-async function isKeyFullyUsable() {
-  if (await publicKey.isRevoked()) return { revoked: true, reasons: [] };
-  const reasons = (publicKey.revocationSignatures || [])
+function revocationReasons(key) {
+  return (key.revocationSignatures || [])
     .map((s) => s.reasonForRevocationFlag)
     .filter((f) => f !== undefined && f !== null);
-  let subRevoked = false;
-  let encSubRevoked = false;
-  try {
-    for (const sk of publicKey.subkeys) {
-      const sr = await sk.isRevoked(publicKey);
-      if (sr) {
-        subRevoked = true;
-        if (sk.getAlgorithmInfo ? true : true) {
-          const algo = sk.getAlgorithmInfo();
-          if (algo && String(algo.curve || algo.algorithm || "").length > 0) {
-          }
-        }
-      }
-    }
-  } catch (e) {}
-  const hasAnyRevocation = reasons.length > 0 || subRevoked;
-  return {
-    revoked: await publicKey.isRevoked(),
-    reasons: reasons,
-    subRevoked: subRevoked
-  };
 }
 
 function fmtDate(d) {
@@ -303,7 +294,7 @@ function fmtDate(d) {
 }
 
 function expiryLabel() {
-  const kd = keyExpiryDate();
+  const kd = keyExpiryDate(publicKey);
   if (kd) return fmtDate(kd);
   try {
     const uidStr = publicKey.users[0].userID.userID || "";
@@ -311,6 +302,57 @@ function expiryLabel() {
     if (m) return m[1];
   } catch (e) {}
   return null;
+}
+
+async function checkKeyserver(fp) {
+  let r;
+  try {
+    r = await fetchWithTimeout(KS_URL + encodeURIComponent(fp), FETCH_TIMEOUT_MS);
+  } catch (e) {
+    return { state: "error", detail: e.name === "AbortError" ? "timed out" : "network/CORS blocked" };
+  }
+  if (r.status === 404) return { state: "absent", detail: "key not found on keyserver" };
+  if (!r.ok) return { state: "error", detail: "HTTP " + r.status };
+  let key;
+  try {
+    const txt = await r.text();
+    key = await openpgp.readKey({ armoredKey: txt });
+  } catch (e) {
+    return { state: "error", detail: "could not parse keyserver key" };
+  }
+  let kfp;
+  try {
+    kfp = key.getFingerprint().toUpperCase();
+  } catch (e) {
+    return { state: "error", detail: "keyserver key has no fingerprint" };
+  }
+  if (kfp !== fp) return { state: "mismatch", detail: "keyserver returned a different key" };
+  let revoked = false;
+  try {
+    revoked = await key.isRevoked();
+  } catch (e) {}
+  return {
+    state: "ok",
+    revoked: revoked,
+    reasons: revocationReasons(key),
+    exp: keyExpiryDate(key)
+  };
+}
+
+function ksLabel(ks) {
+  if (ks.state === "ok") {
+    if (ks.revoked) {
+      const soft = ks.reasons.some((f) => f === 2 || f === 3);
+      const hard = ks.reasons.some((f) => f === 0 || f === 1) || ks.reasons.length === 0;
+      if (soft && !hard) return { text: "reachable, REVOKED (soft: usable)", cls: "pinwarn" };
+      return { text: "reachable, REVOKED (hard deny)", cls: "pinerr" };
+    }
+    if (ks.exp && ks.exp.getTime() < Date.now()) return { text: "reachable, EXPIRED", cls: "pinerr" };
+    return { text: "reachable, no revocation", cls: "pinvalid" };
+  }
+  if (ks.state === "absent") return { text: ks.detail, cls: "pinneutral" };
+  if (ks.state === "mismatch") return { text: "MISMATCH: " + ks.detail, cls: "pinerr" };
+  return { text: "check failed (" + ks.detail + ") - using repo key only", cls: "pinwarn" };
 }
 
 function addFiles(list) {
@@ -343,7 +385,6 @@ function render() {
         caret.textContent = "▌";
         div.appendChild(caret);
       }
-      if (!isLast && !lock) div.innerHTML = esc(line);
     } else {
       if (!cache[i] || cache[i].src !== line) {
         cache[i] = { src: line, scr: scrambleStr(line), settleAt: Date.now() + 500 };
@@ -433,6 +474,12 @@ function renderPins() {
     div.textContent = txt;
     pinrows.appendChild(div);
   });
+  if (ksStatus) {
+    const ks = document.createElement("div");
+    ks.className = ksStatus.cls;
+    ks.textContent = "keys.openpgp.org: " + ksStatus.text;
+    pinrows.appendChild(ks);
+  }
 }
 
 async function loadKey() {
@@ -442,6 +489,7 @@ async function loadKey() {
   source.textContent = "";
   loadedFp = null;
   loadedStatus = null;
+  ksStatus = null;
   resetNotices();
   try {
     let pins;
@@ -496,9 +544,33 @@ async function loadKey() {
     } catch (e) {}
     contactEmail = email;
 
-    const revoked = await publicKey.isRevoked();
-    const expDate = keyExpiryDate();
+    const baseRevoked = await publicKey.isRevoked();
+    const baseReasons = revocationReasons(publicKey);
+    const baseExp = keyExpiryDate(publicKey);
+
+    let ks = { state: "error", detail: "not checked" };
+    try {
+      ks = await checkKeyserver(fp);
+    } catch (e) {
+      ks = { state: "error", detail: "check failed" };
+    }
+    ksStatus = ksLabel(ks);
+
+    let ksRevoked = false;
+    let ksReasons = [];
+    let ksExp = null;
+    if (ks.state === "ok") {
+      ksRevoked = ks.revoked;
+      ksReasons = ks.reasons;
+      ksExp = ks.exp;
+    }
+
+    const expDates = [baseExp, ksExp].filter((d) => d instanceof Date);
+    const expDate = expDates.length ? new Date(Math.min(...expDates.map((d) => d.getTime()))) : null;
     const expired = expDate !== null && expDate.getTime() < Date.now();
+
+    const allRevoked = baseRevoked || ksRevoked;
+    const allReasons = baseReasons.concat(ksReasons);
     const lbl = expiryLabel();
 
     if (expired) {
@@ -507,14 +579,11 @@ async function loadKey() {
       die("Key is EXPIRED (was valid until " + fmtDate(expDate) + ", source: " + src + "). Encryption is disabled.");
       return;
     }
-    if (revoked) {
-      const reasons = (publicKey.revocationSignatures || [])
-        .map((s) => s.reasonForRevocationFlag)
-        .filter((f) => f !== undefined && f !== null);
-      const soft = reasons.some((f) => f === 2 || f === 3);
-      const hard = reasons.some((f) => f === 0 || f === 1) || reasons.length === 0;
+    if (allRevoked) {
+      const soft = allReasons.some((f) => f === 2 || f === 3);
+      const hard = allReasons.some((f) => f === 0 || f === 1) || allReasons.length === 0;
       if (soft && !hard) {
-        const reasonName = reasons.includes(2) ? "superseded by a newer key" : "retired";
+        const reasonName = allReasons.includes(2) ? "superseded by a newer key" : "retired";
         loadedStatus = { text: "REVOKED (" + reasonName + ", usable)", cls: "pinwarn" };
         renderPins();
         warnObsolete(reasonName);
@@ -545,7 +614,7 @@ async function loadKey() {
     contactEmail = null;
     keyinfo.className = "err";
     keyinfo.textContent = "Could not load the public key. Encryption is disabled.";
-    setStatus("Key unavailable - try again later.", "err");
+    setStatus("Key unavailable (" + e.message + ").", "err");
     retryBtn.hidden = false;
     renderPins();
   }
