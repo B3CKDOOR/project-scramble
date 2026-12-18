@@ -97,7 +97,7 @@ label.chk { font-size: 0.85rem; color: #8a8aa0; display: flex; gap: 0.4rem; alig
 import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
 
 const KEY_URL = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
-const CONTACT_EMAIL = "b3ckdoor@protonmail.com";
+const PIN_URL = "hash.txt";
 const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const DISCLAIMER_TEXT = "The scrambled text on screen is a visual effect only. ONLY use the Copy button - text selected on screen may not be really encrypted.";
 
@@ -107,6 +107,7 @@ const copyBtn = $("copyBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), 
 const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer");
 
 let publicKey = null;
+let contactEmail = null;
 let armored = null;
 let cache = [];
 
@@ -117,11 +118,12 @@ function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(
 
 function die(message) {
   publicKey = null;
+  contactEmail = null;
   keyinfo.className = "err";
   keyinfo.textContent = message;
   disclaimer.classList.add("revoked");
-  disclaimer.textContent = "THIS KEY IS REVOKED OR EXPIRED - DO NOT USE THIS PAGE TO SEND MESSAGES.";
-  setStatus("Key revoked.", "err");
+  disclaimer.textContent = "THIS KEY IS REVOKED, EXPIRED OR DOES NOT MATCH THE PINNED FINGERPRINT IN HASH.TXT - DO NOT USE THIS PAGE TO SEND MESSAGES.";
+  setStatus("Key rejected.", "err");
   retryBtn.hidden = false;
   copyBtn.disabled = true;
 }
@@ -130,14 +132,24 @@ function warnObsolete(reasonName) {
   disclaimer.classList.add("obsolete");
   disclaimer.textContent = "WARNING: this key was " + reasonName + ". The recipient may NOT be able to read your message. Continue at your own risk.";
   keyinfo.className = "warn";
-  setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
-  retryBtn.hidden = false;
 }
 
 function resetNotices() {
   disclaimer.classList.remove("revoked", "obsolete");
   disclaimer.textContent = DISCLAIMER_TEXT;
   disclaimer.hidden = false;
+}
+
+async function loadPin() {
+  const r = await fetch(PIN_URL, { cache: "no-store" });
+  if (!r.ok) throw new Error("hash.txt unavailable (HTTP " + r.status + ")");
+  const text = await r.text();
+  const pins = text
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, "").toUpperCase())
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  if (pins.length === 0) throw new Error("hash.txt contains no fingerprints");
+  return pins;
 }
 
 function render() {
@@ -200,6 +212,14 @@ async function loadKey() {
   copyBtn.disabled = true;
   resetNotices();
   try {
+    let pins;
+    try {
+      pins = await loadPin();
+    } catch (e) {
+      die("PIN FILE FAILED: " + e.message + " Do not use this page.");
+      return;
+    }
+
     const r = await fetch(KEY_URL, { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const buf = new Uint8Array(await r.arrayBuffer());
@@ -209,9 +229,23 @@ async function loadKey() {
     } else {
       publicKey = await openpgp.readKey({ binaryKey: buf });
     }
+
     const fp = publicKey.getFingerprint().toUpperCase();
-    let uid = "";
-    try { uid = " (" + publicKey.users[0].userID.userID + ")"; } catch (e) {}
+    if (!pins.includes(fp)) {
+      die("KEY FINGERPRINT MISMATCH - this key is not pinned in hash.txt. Do not use this page.");
+      return;
+    }
+
+    let name = "";
+    let email = null;
+    try {
+      const uidStr = publicKey.users[0].userID.userID || "";
+      const nm = uidStr.match(/^([^<(]*)/);
+      if (nm) name = nm[1].trim();
+      const em = uidStr.match(/<([^>]+)>/);
+      if (em) email = em[1];
+    } catch (e) {}
+    contactEmail = email;
 
     const revoked = await publicKey.isRevoked();
     const exp = publicKey.getExpirationTime();
@@ -228,10 +262,10 @@ async function loadKey() {
       const soft = reasons.some((f) => f === 2 || f === 3);
       const hard = reasons.some((f) => f === 0 || f === 1) || reasons.length === 0;
       if (soft && !hard) {
-        const name = reasons.includes(2) ? "superseded by a newer key" : "retired";
-        warnObsolete(name);
-        keyinfo.textContent = "Key " + uid + " " + fp + " (REVOKED: " + name + ")";
-        setStatus("Key " + name + " - encryption allowed, delivery not guaranteed.", "warn");
+        const reasonName = reasons.includes(2) ? "superseded by a newer key" : "retired";
+        warnObsolete(reasonName);
+        keyinfo.textContent = "Encrypting to: " + name + " " + fp + " (REVOKED: " + reasonName + ")";
+        setStatus("Key " + reasonName + " - encryption allowed, delivery not guaranteed.", "warn");
         updateButtons();
         return;
       }
@@ -240,12 +274,13 @@ async function loadKey() {
     }
 
     keyinfo.className = "ok";
-    keyinfo.textContent = "Encrypting to: " + uid + " " + fp;
+    keyinfo.textContent = "Encrypting to: " + name + " " + fp;
     setStatus("Ready");
     retryBtn.hidden = true;
     updateButtons();
   } catch (e) {
     publicKey = null;
+    contactEmail = null;
     keyinfo.className = "err";
     keyinfo.textContent = "Could not load the public key. Encryption is disabled.";
     setStatus("Key unavailable - try again later.", "err");
@@ -276,7 +311,7 @@ copyBtn.addEventListener("click", async () => {
     armor.textContent = armored;
     armor.style.display = "block";
     ta.disabled = true;
-    mailBtn.hidden = false;
+    mailBtn.hidden = !contactEmail;
     resetBtn.hidden = false;
     setStatus("Real PGP ciphertext copied to clipboard.", "ok");
   } catch (e) {
@@ -286,10 +321,10 @@ copyBtn.addEventListener("click", async () => {
 });
 
 mailBtn.addEventListener("click", async () => {
-  if (!armored) return;
+  if (!armored || !contactEmail) return;
   await navigator.clipboard.writeText(armored);
   setStatus("Ciphertext copied again - paste it in your email.", "ok");
-  const url = "mailto:" + CONTACT_EMAIL +
+  const url = "mailto:" + contactEmail +
     "?subject=" + encodeURIComponent("Encrypted message") +
     "&body=" + encodeURIComponent("Paste the copied ciphertext here, then send.");
   window.location.href = url;
