@@ -205,6 +205,18 @@ function resetNotices() {
   disclaimer.hidden = false;
 }
 
+async function fetchWithTimeout(url) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return new Uint8Array(await r.arrayBuffer());
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 async function loadPin() {
   const r = await fetch(PIN_URL, { cache: "no-store" });
   if (!r.ok) throw new Error("hash.txt unavailable (HTTP " + r.status + ")");
@@ -227,9 +239,7 @@ async function loadPin() {
 }
 
 async function fetchKeyBytes(url) {
-  const r = await fetch(url, { cache: "no-store" });
-  if (!r.ok) throw new Error("HTTP " + r.status);
-  return new Uint8Array(await r.arrayBuffer());
+  return await fetchWithTimeout(url);
 }
 
 async function parseKey(buf) {
@@ -255,6 +265,34 @@ function keyExpiryDate() {
   const finite = times.filter((t) => Number.isFinite(t) && t > 0);
   if (finite.length === 0) return null;
   return new Date(Math.min(...finite));
+}
+
+async function isKeyFullyUsable() {
+  if (await publicKey.isRevoked()) return { revoked: true, reasons: [] };
+  const reasons = (publicKey.revocationSignatures || [])
+    .map((s) => s.reasonForRevocationFlag)
+    .filter((f) => f !== undefined && f !== null);
+  let subRevoked = false;
+  let encSubRevoked = false;
+  try {
+    for (const sk of publicKey.subkeys) {
+      const sr = await sk.isRevoked(publicKey);
+      if (sr) {
+        subRevoked = true;
+        if (sk.getAlgorithmInfo ? true : true) {
+          const algo = sk.getAlgorithmInfo();
+          if (algo && String(algo.curve || algo.algorithm || "").length > 0) {
+          }
+        }
+      }
+    }
+  } catch (e) {}
+  const hasAnyRevocation = reasons.length > 0 || subRevoked;
+  return {
+    revoked: await publicKey.isRevoked(),
+    reasons: reasons,
+    subRevoked: subRevoked
+  };
 }
 
 function fmtDate(d) {
