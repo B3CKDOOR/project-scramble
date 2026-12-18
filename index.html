@@ -94,6 +94,8 @@ footer {
   border-radius: 4px; padding: 0.1rem 0.3rem; font-size: 0.72rem;
 }
 #source { color: #3a3a4a; user-select: text; -webkit-user-select: text; }
+#footright { display: flex; gap: 0.7rem; align-items: baseline; text-align: right; }
+#build { color: #4a4a5e; user-select: text; -webkit-user-select: text; }
 #status { color: #7fd18c; text-align: right; }
 #status.warn { color: #ffb060; }
 #status.err { color: #ff8080; }
@@ -144,12 +146,16 @@ footer {
     </div>
     <span id="source"></span>
   </div>
-  <span id="status"></span>
+  <div id="footright">
+    <span id="build"></span>
+    <span id="status"></span>
+  </div>
 </footer>
 
 <script type="module">
 import * as openpgp from "https://cdn.jsdelivr.net/npm/openpgp@5.11.2/+esm";
 
+const BUILD = "18/12/2026 04:26";
 const KEY_URL_PRIMARY = "key.gpg";
 const KEY_URL_FALLBACK = "https://raw.githubusercontent.com/B3CKDOOR/.github/refs/heads/main/B3CKDOOR.gpg";
 const PIN_URL = "hash.txt";
@@ -164,7 +170,7 @@ const ta = $("ta"), view = $("view"), editor = $("editor"), armor = $("armor"), 
 const copyBtn = $("copyBtn"), addBtn = $("addBtn"), mailBtn = $("mailBtn"), resetBtn = $("resetBtn"), retryBtn = $("retryBtn");
 const liveLock = $("liveLock"), status = $("status"), keyinfo = $("keyinfo"), disclaimer = $("disclaimer"), source = $("source");
 const fileIn = $("fileIn"), unstableChk = $("unstableChk"), srcsel = $("srcsel"), srcrow = $("srcrow");
-const pinsbox = $("pinsbox"), pinrows = $("pinrows");
+const pinsbox = $("pinsbox"), pinrows = $("pinrows"), buildEl = $("build");
 
 let publicKey = null;
 let contactEmail = null;
@@ -181,6 +187,18 @@ let loadSrc = "auto";
 function setStatus(text, cls) { status.textContent = text; status.className = cls || ""; }
 function randChar() { return GLYPHS[(Math.random() * GLYPHS.length) | 0]; }
 function scrambleStr(s) { return Array.from(s, () => randChar()).join(""); }
+
+function classifyRevocation(reasons) {
+  const hard = reasons.some((f) => f === 0 || f === 2) || reasons.length === 0;
+  const soft = reasons.some((f) => f === 1 || f === 3);
+  return { hard: hard, soft: soft && !hard };
+}
+
+function softReasonName(reasons) {
+  if (reasons.includes(1)) return "superseded by a newer key";
+  if (reasons.includes(3)) return "no longer used";
+  return "retired";
+}
 
 function die(message) {
   publicKey = null;
@@ -342,9 +360,8 @@ async function checkKeyserver(fp) {
 function ksLabel(ks) {
   if (ks.state === "ok") {
     if (ks.revoked) {
-      const soft = ks.reasons.some((f) => f === 2 || f === 3);
-      const hard = ks.reasons.some((f) => f === 0 || f === 1) || ks.reasons.length === 0;
-      if (soft && !hard) return { text: "reachable, REVOKED (soft: usable)", cls: "pinwarn" };
+      const cls = classifyRevocation(ks.reasons);
+      if (cls.soft) return { text: "reachable, REVOKED (soft: usable)", cls: "pinwarn" };
       return { text: "reachable, REVOKED (hard deny)", cls: "pinerr" };
     }
     if (ks.exp && ks.exp.getTime() < Date.now()) return { text: "reachable, EXPIRED", cls: "pinerr" };
@@ -580,10 +597,9 @@ async function loadKey() {
       return;
     }
     if (allRevoked) {
-      const soft = allReasons.some((f) => f === 2 || f === 3);
-      const hard = allReasons.some((f) => f === 0 || f === 1) || allReasons.length === 0;
-      if (soft && !hard) {
-        const reasonName = allReasons.includes(2) ? "superseded by a newer key" : "retired";
+      const cls = classifyRevocation(allReasons);
+      if (cls.soft) {
+        const reasonName = softReasonName(allReasons);
         loadedStatus = { text: "REVOKED (" + reasonName + ", usable)", cls: "pinwarn" };
         renderPins();
         warnObsolete(reasonName);
@@ -796,6 +812,7 @@ editor.addEventListener("click", (e) => {
   ta.focus();
 });
 
+buildEl.textContent = "build " + BUILD;
 render();
 loadKey();
 </script>
